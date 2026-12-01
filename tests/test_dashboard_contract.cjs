@@ -38,3 +38,91 @@ if (liveFile) {
   context.validateDashboardPayload(live);
   console.log(`PASS: missing versus zero, malformed payloads, row count, timestamp, gap reconciliation; ${live.rows.length} actual published rows accepted`);
 } else console.log('PASS: missing versus zero, malformed payloads, row count, timestamp and gap reconciliation');
+
+async function checkGoogleRecovery() {
+  const account = 'employee@ekmtc.com';
+  const storage = new Map();
+  const location = {
+    origin: 'https://jkpark-create.github.io',
+    pathname: '/EFC_LSS_monitoring/',
+    protocol: 'https:',
+    search: '',
+    hash: '',
+  };
+  let response;
+  let appOpens = 0;
+  let error;
+  const auth = vm.createContext({
+    location,
+    URLSearchParams,
+    crypto: {randomUUID: () => 'test-request-id'},
+    sessionStorage: {
+      getItem: key => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, value),
+      removeItem: key => storage.delete(key),
+    },
+    history: {replaceState: () => { location.hash = ''; }},
+    fetch: async () => {
+      if (response instanceof Error) throw response;
+      return response;
+    },
+    showApp: () => { appOpens += 1; },
+    setLoginError: value => { error = value; },
+    t: () => ({
+      sessionExpired: 'expired',
+      sessionCheckFailed: 'temporary',
+      loginCanceled: 'incomplete',
+      accountMismatch: 'wrong account',
+      domainDenied: () => 'domain denied',
+    }),
+  });
+  vm.runInContext(html.slice(html.indexOf('    const GOOGLE_CLIENT_ID'), html.indexOf('    let appInitialized')), auth);
+  vm.runInContext(html.slice(html.indexOf('    function authRedirectUri'), html.indexOf('    function validateDashboardPayload')), auth);
+
+  auth.doLogin();
+  const firstLogin = new URL(location.href);
+  assert.equal(firstLogin.searchParams.get('prompt'), 'select_account');
+  assert.equal(firstLogin.searchParams.get('redirect_uri'), location.origin + location.pathname);
+  location.hash = '#access_token=fixture&state=wrong-state';
+  await auth.checkSession();
+  assert.equal(error, 'incomplete');
+  assert.equal(appOpens, 0);
+
+  storage.set('efcLssGoogleToken', 'old-fixture');
+  storage.set('efcLssGoogleUser', JSON.stringify({email: account}));
+  response = new Error('temporary connection failure');
+  await auth.checkSession();
+  assert.equal(error, 'temporary');
+  assert.equal(storage.get('efcLssGoogleToken'), 'old-fixture');
+  response = {status: 401};
+  await auth.checkSession();
+  assert.equal(error, 'expired');
+  assert.equal(storage.has('efcLssGoogleToken'), false);
+
+  const complete = async (email, verified = true) => {
+    auth.doLogin();
+    const request = new URL(location.href);
+    assert.equal(request.searchParams.get('login_hint'), account);
+    assert.equal(request.searchParams.has('prompt'), false);
+    location.hash = '#access_token=new-fixture&state=' + request.searchParams.get('state');
+    response = {ok: true, json: async () => ({email, verified_email: verified})};
+    await auth.checkSession();
+  };
+  await complete(account, false);
+  assert.equal(error, 'domain denied');
+  await complete('different@ekmtc.com');
+  assert.equal(error, 'wrong account');
+  assert.equal(appOpens, 0);
+  await complete(account);
+  assert.equal(appOpens, 1);
+  assert.equal(location.hash, '');
+  assert.equal(storage.get('efcLssGoogleToken'), 'new-fixture');
+  await auth.checkSession();
+  assert.equal(appOpens, 2);
+  console.log('PASS: Google sign-in and same-account recovery, invalid callback, network failure, and verified account');
+}
+
+checkGoogleRecovery().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});
